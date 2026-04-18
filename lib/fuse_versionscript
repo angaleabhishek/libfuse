@@ -229,6 +229,11 @@ FUSE_3.19 {
 		fuse_lowlevel_notify_prune;
 } FUSE_3.18;
 
+FUSE_3.20 {
+	global:
+		fuse_loop_cfg_set_active_threads;
+} FUSE_3.19;
+
 # Local Variables:
 # indent-tabs-mode: t
 # End:
