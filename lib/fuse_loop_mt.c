@@ -34,6 +34,8 @@
 #define FUSE_LOOP_MT_DEF_MAX_THREADS 10
 #define FUSE_LOOP_MT_DEF_IDLE_THREADS -1 /* thread destruction is disabled
                                           * by default */
+#define FUSE_LOOP_MT_DEF_ACTIVE_THREADS 0 /* cache-affine wake-up is disabled
+                                           * by default; opt in to enable */
 
 /* an arbitrary large value that cannot be valid */
 #define FUSE_LOOP_MT_MAX_THREADS      (100U * 1000)
@@ -62,6 +64,13 @@ struct fuse_mt {
 	int clone_fd;
 	int max_idle;
 	int max_threads;
+	/* Cache-affine wake-up: cap on threads concurrently in receive_buf.
+	 * When max_active > 0, excess workers park on parked_cv instead of
+	 * blocking in /dev/fuse read(). See fuse_loop_cfg_set_active_threads. */
+	unsigned int max_active;
+	unsigned int numactive;
+	unsigned int numparked;
+	pthread_cond_t parked_cv;
 };
 
 static struct fuse_chan *fuse_chan_new(int fd)
@@ -133,9 +142,42 @@ static void *fuse_do_work(void *data)
 		int isforget = 0;
 		int res;
 
+		/* Cache-affine wake-up: limit how many workers are concurrently
+		 * blocked in receive_buf (parked in /dev/fuse read). When the
+		 * active set is full, sleep on the userspace condvar instead.
+		 * This shrinks the kernel's wait-queue candidate pool, which
+		 * preserves CPU cache locality on request delivery. */
+		if (mt->max_active > 0) {
+			pthread_mutex_lock(&mt->lock);
+			while (mt->numactive >= mt->max_active &&
+			       !fuse_session_exited(mt->se)) {
+				mt->numparked++;
+				pthread_cond_wait(&mt->parked_cv, &mt->lock);
+				mt->numparked--;
+			}
+			if (fuse_session_exited(mt->se)) {
+				pthread_mutex_unlock(&mt->lock);
+				break;
+			}
+			mt->numactive++;
+			pthread_mutex_unlock(&mt->lock);
+		}
+
 		pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
 		res = fuse_session_receive_buf_int(mt->se, &w->fbuf, w->ch);
 		pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+
+		if (mt->max_active > 0) {
+			pthread_mutex_lock(&mt->lock);
+			mt->numactive--;
+			/* Hand our active slot to a parked thread so it can
+			 * call receive_buf while we go on to process this
+			 * request. Keeps the kernel /dev/fuse waitq populated
+			 * with ~max_active hot threads while we are busy. */
+			if (mt->numparked > 0)
+				pthread_cond_signal(&mt->parked_cv);
+			pthread_mutex_unlock(&mt->lock);
+		}
 		if (res == -EINTR)
 			continue;
 		if (res <= 0) {
@@ -352,6 +394,10 @@ int err;
 	mt.numavail = 0;
 	mt.max_idle = config->max_idle_threads;
 	mt.max_threads = config->max_threads;
+	mt.max_active = config->max_active_threads;
+	mt.numactive = 0;
+	mt.numparked = 0;
+	pthread_cond_init(&mt.parked_cv, NULL);
 	mt.main.thread_id = pthread_self();
 	mt.main.prev = mt.main.next = &mt.main;
 	sem_init(&mt.finish, 0, 0);
@@ -365,7 +411,10 @@ int err;
 		while (!fuse_session_exited(se))
 			sem_wait(&mt.finish);
 
-		pthread_mutex_lock(&mt.lock);
+pthread_mutex_lock(&mt.lock);
+		/* Wake any cache-affine parked workers so they can observe
+		 * fuse_session_exited() and exit cleanly. */
+		pthread_cond_broadcast(&mt.parked_cv);
 		for (w = mt.main.next; w != &mt.main; w = w->next)
 			pthread_cancel(w->thread_id);
 		mt.exit = 1;
@@ -377,6 +426,7 @@ int err;
 		err = mt.error;
 	}
 
+pthread_cond_destroy(&mt.parked_cv);
 	pthread_mutex_destroy(&mt.lock);
 	sem_destroy(&mt.finish);
 	if(se->error != 0)
@@ -431,10 +481,11 @@ struct fuse_loop_config *fuse_loop_cfg_create(void)
 	if (config == NULL)
 		return NULL;
 
-	config->version_id       = FUSE_LOOP_MT_V2_IDENTIFIER;
-	config->max_idle_threads = FUSE_LOOP_MT_DEF_IDLE_THREADS;
-	config->max_threads      = FUSE_LOOP_MT_DEF_MAX_THREADS;
-	config->clone_fd         = FUSE_LOOP_MT_DEF_CLONE_FD;
+	config->version_id          = FUSE_LOOP_MT_V2_IDENTIFIER;
+	config->max_idle_threads    = FUSE_LOOP_MT_DEF_IDLE_THREADS;
+	config->max_threads         = FUSE_LOOP_MT_DEF_MAX_THREADS;
+	config->max_active_threads  = FUSE_LOOP_MT_DEF_ACTIVE_THREADS;
+	config->clone_fd            = FUSE_LOOP_MT_DEF_CLONE_FD;
 
 	return config;
 }
@@ -476,6 +527,19 @@ void fuse_loop_cfg_set_max_threads(struct fuse_loop_config *config,
 				   unsigned int value)
 {
 	config->max_threads = value;
+}
+
+void fuse_loop_cfg_set_active_threads(struct fuse_loop_config *config,
+				      unsigned int value)
+{
+	if (value > FUSE_LOOP_MT_MAX_THREADS) {
+		fuse_log(FUSE_LOG_ERR,
+			 "Ignoring invalid max active threads value "
+			 "%u > max (%u).\n", value,
+			 FUSE_LOOP_MT_MAX_THREADS);
+		return;
+	}
+	config->max_active_threads = value;
 }
 
 void fuse_loop_cfg_set_clone_fd(struct fuse_loop_config *config,

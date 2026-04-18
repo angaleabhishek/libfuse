@@ -182,6 +182,7 @@ FUSE_3.12 {
 		fuse_loop_cfg_set_idle_threads;
 		fuse_loop_cfg_set_max_threads;
 		fuse_loop_cfg_set_clone_fd;
+		fuse_loop_cfg_set_active_threads;
 		fuse_loop_cfg_convert;
 		fuse_parse_cmdline;
 		fuse_parse_cmdline_30;

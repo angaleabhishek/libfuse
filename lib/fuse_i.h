@@ -136,6 +136,26 @@ struct fuse_loop_config
 	 *  As of now threads are created dynamically
 	 */
 	unsigned int max_threads;
+
+	/**
+	 *  Cap on the number of worker threads concurrently blocked in
+	 *  fuse_session_receive_buf_internal() (i.e. parked in read() on
+	 *  /dev/fuse waiting for the kernel to deliver a request).
+	 *
+	 *  When set to a value > 0, only this many workers are kept hot in
+	 *  the kernel /dev/fuse wait queue at a time. Excess workers sleep
+	 *  on a userspace condvar instead. This limits the set of threads
+	 *  that the kernel can pick when waking on incoming requests, which
+	 *  preserves CPU cache locality (fewer scheduler migrations and
+	 *  fewer L1/L2/L3 misses per request).
+	 *
+	 *  The total worker pool can still grow up to max_threads; only the
+	 *  number actively contending for kernel-side wake-up is capped.
+	 *
+	 *  When set to 0 (the default), all idle workers block in
+	 *  receive_buf as before — preserving the historical behavior.
+	 */
+	unsigned int max_active_threads;
 };
 #endif
 

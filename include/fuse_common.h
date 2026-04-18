@@ -897,6 +897,24 @@ void fuse_loop_cfg_set_clone_fd(struct fuse_loop_config *config,
 				unsigned int value);
 
 /**
+ * fuse_loop_config setter to cap the number of worker threads concurrently
+ * blocked in receive_buf (parked in /dev/fuse read).
+ *
+ * When set to a value > 0, only that many workers are kept hot in the
+ * kernel /dev/fuse wait queue at a time; excess workers sleep on a
+ * userspace condvar. This shrinks the set of threads the kernel may
+ * wake on incoming requests, which improves CPU cache locality (fewer
+ * scheduler migrations and L1/L2/L3 misses per request) without
+ * shrinking the underlying worker pool. Useful when max_threads is
+ * large and many workers would otherwise sit idle in /dev/fuse read.
+ *
+ * Set to 0 (the default) for legacy behavior — all idle workers
+ * contend for kernel wake-up.
+ */
+void fuse_loop_cfg_set_active_threads(struct fuse_loop_config *config,
+				      unsigned int value);
+
+/**
  * Convert old config to more recernt fuse_loop_config2
  *
  * @param config current config2 type
